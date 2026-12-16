@@ -41,6 +41,19 @@ FetchContent_Declare(llama_cpp
     PATCH_COMMAND "${GIT_EXECUTABLE}" apply --no-index "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minicpm5-lazy.patch"
 )
 FetchContent_MakeAvailable(llama_cpp)
+# Existing build trees have already completed FetchContent's patch step.
+# Apply decode patches to the pinned sources on both fresh and incremental builds.
+if(NOT FETCHCONTENT_SOURCE_DIR_LLAMA_CPP)
+    foreach(patch_name IN ITEMS minicpm5-q6 minicpm5-q8-attention)
+        set(decode_patch "${CMAKE_CURRENT_SOURCE_DIR}/third_party/${patch_name}.patch")
+        execute_process(COMMAND "${GIT_EXECUTABLE}" apply --no-index --reverse --check "${decode_patch}"
+            WORKING_DIRECTORY "${llama_cpp_SOURCE_DIR}" RESULT_VARIABLE needs_patch ERROR_QUIET)
+        if(needs_patch)
+            execute_process(COMMAND "${GIT_EXECUTABLE}" apply --no-index "${decode_patch}"
+                WORKING_DIRECTORY "${llama_cpp_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+        endif()
+    endforeach()
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Restrict demand-zero initialization to private KV buffers, never mapped weights.
     target_sources(llama PRIVATE src/backend/kv_clear.c)

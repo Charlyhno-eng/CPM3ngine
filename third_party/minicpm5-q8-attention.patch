@@ -1,0 +1,34 @@
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml.h"
+ #include "unary-ops.h"
+ #include "vec.h"
++#include "quants.h"
+ 
+ #include <algorithm>
+ #include <cfloat>
+@@ -9181,6 +9182,23 @@
+             // V += v*expf(s - M)
+             if (v->type == GGML_TYPE_F16) {
+                 ggml_vec_mad_f16_f32(DV, VKQ32, (const ggml_fp16_t *) v_data, vs);
++#if defined(__AVX512BW__) && defined(__FMA__)
++            } else if (v->type == GGML_TYPE_Q8_0 && DV == 128 && !params->use_ref) {
++                // Expand each Q8_0 block in registers. Preserve the FP32 rounding
++                // of dequantization before the attention multiply-add.
++                const __m512 weight = _mm512_set1_ps(vs);
++                const auto * blocks = (const block_q8_0 *) v_data;
++                for (int j = 0; j < 128; j += QK8_0) {
++                    const block_q8_0 & block = blocks[j/QK8_0];
++                    const __m512 scale_v = _mm512_set1_ps(GGML_CPU_FP16_TO_FP32(block.d));
++                    for (int k = 0; k < QK8_0; k += 16) {
++                        const __m128i qv = _mm_loadu_si128((const __m128i *) (block.qs + k));
++                        const __m512 values = _mm512_mul_ps(scale_v, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(qv)));
++                        float * sum = VKQ32 + j + k;
++                        _mm512_storeu_ps(sum, _mm512_fmadd_ps(values, weight, _mm512_loadu_ps(sum)));
++                    }
++                }
++#endif
+             } else if (v_to_float) {
+                 v_to_float(v_data, V32, DV);
+                 ggml_vec_mad_f32(DV, VKQ32, V32, vs);

@@ -1,0 +1,92 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1826,6 +1826,38 @@
+ #endif
+     }
+ 
++#if defined(__AVX512BW__) && defined(__AVX2__) && defined(__FMA__)
++    // Single-token MoE decode: distribute contiguous spans of the selected
++    // projections directly, avoiding per-expert tables and chunk counters.
++    if (ids->ne[1] == 1 && ne12 == 1 && ne13 == 1 && type == GGML_TYPE_Q6_K &&
++            src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
++        ggml_barrier(params->threadpool);
++        const size_t stride = ggml_row_size(vec_dot_type, ne10);
++        const int64_t rows = ne01 * n_ids;
++        const int64_t end = rows * (ith + 1) / nth;
++        for (int64_t start = rows * ith / nth; start < end; ) {
++            const int id = start / ne01;
++            const int expert = *(const int32_t *) ((const char *) ids->data + id*ids->nb[0]);
++            const int64_t first = start % ne01;
++            const int64_t count = MIN(end - start, ne01 - first);
++            float * out = (float *) ((char *) dst->data + id*nb1) + first;
++            if (expert == -1) {
++                memset(out, 0, count*sizeof(float));
++            } else {
++                GGML_ASSERT(expert >= 0 && expert < n_as);
++                const char * weights = (const char *) src0->data + expert*nb02 + first*nb01;
++                const char * input = (const char *) params->wdata + (id % ne11)*stride;
++                for (int64_t row = 0; row < count; ++row) {
++                    type_traits_cpu[type].vec_dot(ne00, out + row, 0, weights + row*nb01, 0, input, 0, 1);
++                }
++            }
++            start += count;
++        }
++        ggml_compute_forward_mul_mat_id_scale(params, dst);
++        return;
++    }
++#endif
++
+     if (ith == 0) {
+         // initialize matrix_row_counts
+         memset(matrix_row_counts, 0, n_as*sizeof(int64_t));
+--- a/ggml/src/ggml-cpu/arch/x86/quants.c
++++ b/ggml/src/ggml-cpu/arch/x86/quants.c
+@@ -2565,7 +2565,47 @@
+ 
+     const int nb = n / QK_K;
+ 
+-#if defined __AVX2__
++#if defined(__AVX512BW__) && defined(__AVX2__) && defined(__FMA__)
++    __m256 acc = _mm256_setzero_ps();
++    const __m512i lo_mask = _mm512_set1_epi8(15);
++    const __m512i hi_mask = _mm512_set1_epi8(48);
++    // Each scale covers 16 weights (eight adjacent pair sums).
++    const __m512i indices = _mm512_set_epi64(
++        0x0003000300030003, 0x0003000300030003, 0x0002000200020002, 0x0002000200020002,
++        0x0001000100010001, 0x0001000100010001, 0, 0);
++    for (int i = 0; i < nb; ++i) {
++        // Prefetch one line 1 KiB ahead, including across adjacent rows.
++        _mm_prefetch((const char *) ((uintptr_t) (x + i) + 1024), _MM_HINT_T1);
++        const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
++        const __m128i scales = _mm_loadu_si128((const __m128i *)x[i].scales);
++        const __m256i sums = _mm256_loadu_si256((const __m256i *)y[i].bsums);
++        const __m256i bias = _mm256_slli_epi32(_mm256_madd_epi16(sums, _mm256_cvtepi8_epi16(scales)), 5);
++        __m512i total = _mm512_setzero_si512();
++        for (int j = 0; j < 2; ++j) {
++            // The two halves of high supply bit pairs 0/2 for a and 4/6 for b.
++            const __m512i low = _mm512_loadu_si512(x[i].ql + 64*j);
++            const __m512i high = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *)(x[i].qh + 32*j)));
++            const __m512i shifts = _mm512_set_epi64(2,2,2,2,4,4,4,4);
++            const __m512i a = _mm512_or_si512(_mm512_and_si512(low, lo_mask),
++                _mm512_and_si512(_mm512_sllv_epi64(high, shifts), hi_mask));
++            const __m512i b = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(low, 4), lo_mask),
++                _mm512_and_si512(_mm512_mask_srli_epi16(high, 0xffff0000, high, 2), hi_mask));
++            for (int k = 0; k < 2; ++k) {
++                const int offset = 8*j + 4*k;
++                const __m512i index = _mm512_add_epi16(indices, _mm512_set1_epi16(offset));
++                const __m512i factor = _mm512_permutexvar_epi16(index,
++                    _mm512_castsi256_si512(_mm256_cvtepi8_epi16(scales)));
++                const __m512i q8 = _mm512_loadu_si512(y[i].qs + 16*offset);
++                const __m512i pairs = _mm512_maddubs_epi16(k ? b : a, q8);
++                total = _mm512_add_epi32(total, _mm512_madd_epi16(pairs, factor));
++            }
++        }
++        // Fold integer lanes before conversion to retain the AVX2 FMA order.
++        const __m256i sum = _mm256_add_epi32(_mm512_castsi512_si256(total), _mm512_extracti64x4_epi64(total, 1));
++        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_sub_epi32(sum, bias)), acc);
++    }
++    *s = hsum_float_8(acc);
++#elif defined __AVX2__
+ 
+     const __m256i m3 = _mm256_set1_epi8(3);
+     const __m256i m15 = _mm256_set1_epi8(15);
