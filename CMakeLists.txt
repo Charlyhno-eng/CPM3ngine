@@ -44,7 +44,8 @@ FetchContent_MakeAvailable(llama_cpp)
 # Existing build trees have already completed FetchContent's patch step.
 # Apply decode patches to the pinned sources on both fresh and incremental builds.
 if(NOT FETCHCONTENT_SOURCE_DIR_LLAMA_CPP)
-    foreach(patch_name IN ITEMS minicpm5-q6 minicpm5-q8-attention)
+    foreach(patch_name IN ITEMS minicpm5-q6 minicpm5-q8-attention minicpm5-q8-keys minicpm5-q8-k
+                                minicpm5-grouped-attention)
         set(decode_patch "${CMAKE_CURRENT_SOURCE_DIR}/third_party/${patch_name}.patch")
         execute_process(COMMAND "${GIT_EXECUTABLE}" apply --no-index --reverse --check "${decode_patch}"
             WORKING_DIRECTORY "${llama_cpp_SOURCE_DIR}" RESULT_VARIABLE needs_patch ERROR_QUIET)
@@ -53,6 +54,8 @@ if(NOT FETCHCONTENT_SOURCE_DIR_LLAMA_CPP)
                 WORKING_DIRECTORY "${llama_cpp_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
         endif()
     endforeach()
+    set_property(SOURCE "${llama_cpp_SOURCE_DIR}/ggml/src/ggml-cpu/ops.cpp"
+        TARGET_DIRECTORY ggml-cpu APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/backend")
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Restrict demand-zero initialization to private KV buffers, never mapped weights.
@@ -64,6 +67,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         ggml_backend_buffer_clear=mini_kv_clear)
     add_executable(CPM3ngine-test-kv EXCLUDE_FROM_ALL tests/kv_clear.c)
     target_link_libraries(CPM3ngine-test-kv PRIVATE llama)
+    add_executable(CPM3ngine-test-q8-k EXCLUDE_FROM_ALL tests/q8_k.c)
+    target_include_directories(CPM3ngine-test-q8-k PRIVATE "${llama_cpp_SOURCE_DIR}/ggml/src")
+    target_link_libraries(CPM3ngine-test-q8-k PRIVATE ggml-cpu ggml-base m)
+    add_executable(CPM3ngine-test-attention EXCLUDE_FROM_ALL tests/grouped_attention.c)
+    target_include_directories(CPM3ngine-test-attention PRIVATE "${llama_cpp_SOURCE_DIR}/ggml/src")
+    target_link_libraries(CPM3ngine-test-attention PRIVATE ggml-cpu ggml-base m)
 endif()
 add_library(mini-engine STATIC src/engine.c src/backend/minicpm_chat_sampler.c)
 target_include_directories(mini-engine PUBLIC src)

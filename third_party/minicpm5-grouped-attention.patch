@@ -1,0 +1,22 @@
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9652,6 +9652,8 @@
+     }
+ }
+ 
++#include "minicpm5-grouped-attention.h"
++
+ static void ggml_compute_forward_flash_attn_ext_f16(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -9699,6 +9701,10 @@
+     const int ith = params->ith;
+     const int nth = params->nth;
+ 
++    if (mini_grouped_attention(params, dst)) {
++        return;
++    }
++
+     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
+     const bool use_ref = params->use_ref;
+ 

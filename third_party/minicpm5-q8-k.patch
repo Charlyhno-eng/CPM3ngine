@@ -1,0 +1,54 @@
+--- a/ggml/src/ggml-cpu/arch/x86/quants.c
++++ b/ggml/src/ggml-cpu/arch/x86/quants.c
+@@ -501,9 +501,50 @@
+ #endif
+ }
+ 
+-// placeholder implementation for Apple targets
+ void quantize_row_q8_K(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
++#if defined(__AVX512BW__) && defined(__AVX2__) && defined(__GNUC__)
++    assert(k % QK_K == 0);
++    if (_MM_GET_ROUNDING_MODE() != _MM_ROUND_NEAREST) {
++        quantize_row_q8_K_ref(x, y, k);
++        return;
++    }
++    block_q8_K * out = y;
++    const __m512i mask = _mm512_set1_epi32(0x7fffffff);
++    for (; k > 0; k -= QK_K, x += QK_K, ++out) {
++        __m512i peak = _mm512_setzero_si512();
++        for (int j = 0; j < QK_K; j += 16) {
++            const __m512i mag = _mm512_and_si512(_mm512_loadu_si512(x + j), mask);
++            peak = _mm512_max_epi32(peak, mag);
++        }
++        const int max_bits = _mm512_reduce_max_epi32(peak);
++        // Fall back for zero, tiny magnitudes (scale may overflow), NaN and infinity.
++        if (max_bits < 0x01000000 || max_bits >= 0x7f800000) {
++            quantize_row_q8_K_ref(x, out, QK_K);
++            continue;
++        }
++
++        // The first maximum determines the sign of the scale, including ties.
++        int first = 0;
++        for (int j = 0; j < QK_K; j += 16) {
++            const __m512i mag = _mm512_and_si512(_mm512_loadu_si512(x + j), mask);
++            const unsigned hits = _mm512_cmpeq_epi32_mask(mag, _mm512_set1_epi32(max_bits));
++            if (hits) {
++                first = j + __builtin_ctz(hits);
++                break;
++            }
++        }
++        const float scale = -127.0f / x[first];
++        out->d = 1.0f / scale;
++        for (int j = 0; j < QK_K; j += 16) {
++            const __m512 v = _mm512_mul_ps(_mm512_set1_ps(scale), _mm512_loadu_ps(x + j));
++            const __m512i q = _mm512_cvt_roundps_epi32(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
++            _mm_storeu_si128((__m128i *) (out->qs + j), _mm512_cvtsepi32_epi8(q));
++            out->bsums[j/16] = _mm512_reduce_add_epi32(q);
++        }
++    }
++#else
+     quantize_row_q8_K_ref(x, y, k);
++#endif
+ }
+ 
+ //===================================== Dot products =================================
