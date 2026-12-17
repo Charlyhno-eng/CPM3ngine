@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="600" viewBox="0 0 1200 300" role="img" aria-labelledby="title">
+  <title id="title">CPM3ngine — MiniCPM5 CPU-only inference</title>
+  <rect width="1200" height="300" fill="#fff3dc"/>
+  <g fill="#203bee" transform="translate(170 150) skewX(-12)">
+    <rect x="-96" y="-35" width="32" height="70" rx="16"/>
+    <rect x="-56" y="-76" width="32" height="152" rx="16"/>
+    <rect x="-16" y="-104" width="32" height="208" rx="16"/>
+    <rect x="24" y="-65" width="32" height="130" rx="16"/>
+    <rect x="64" y="-34" width="32" height="68" rx="16"/>
+    <circle cx="80" cy="-64" r="16" fill="#ff5326"/>
+  </g>
+  <text x="311" y="162" font-family="DejaVu Sans, sans-serif" font-weight="bold" font-size="108" letter-spacing="-6" fill="#101b51">CPM3ngine</text>
+  <g font-family="DejaVu Sans Mono, monospace" font-size="30">
+    <rect x="321" y="198" width="180" height="48" rx="6" fill="#203bee"/>
+    <text x="339" y="232" fill="#fff3dc">MiniCPM5</text>
+    <text x="525" y="232" fill="#101b51">CPU-only inference</text>
+  </g>
+  <path fill="#203bee" d="M1100 0h100v300h-164z"/>
+  <path fill="#ff5326" d="M1050 0h28l-64 300h-28z"/>
+</svg>
