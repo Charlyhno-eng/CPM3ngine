@@ -1,4 +1,4 @@
-![CPM3ngine — MiniCPM5 CPU-only inference](docs/assets/minicpm5-cobalt.png)
+![CPM3ngine — MiniCPM5 CPU-only inference](docs/assets/minicpm5-cobalt-v2.png)
 
 # CPM3ngine
 
