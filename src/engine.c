@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "engine.h"
+#include "backend/minicpm5_draft.h"
 #include "backend/minicpm_chat_sampler.h"
 
 #include <ggml-cpu.h>
@@ -47,6 +48,8 @@ struct MiniEngine {
     const struct llama_vocab *vocab;
     struct llama_sampler *sampler;
     struct ggml_threadpool *pool;
+    MiniDraft *draft;
+    bool draft_ready;
     llama_token *prompt;
     llama_token *answer;
     llama_token system[SYSTEM_SIZE];
@@ -245,8 +248,13 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
     // Share the prompt between the chat and its temporary generation sequence.
     context.n_seq_max = 2;
     context.kv_unified = true;
-    context.n_outputs_max_per_seq = 1;
-    context.n_outputs_max = context.n_seq_max;
+    const char *draft_path = NULL;
+#ifdef MINI_VERIFY_ROUTER
+    draft_path = getenv("MINI_DSPARK");
+    if (draft_path && !*draft_path) draft_path = NULL;
+#endif
+    context.n_outputs_max_per_seq = draft_path ? MINI_PROPOSALS + 1 : 1;
+    context.n_outputs_max = context.n_seq_max * context.n_outputs_max_per_seq;
     context.no_perf = true;
     context.n_threads = threads;
     context.n_threads_batch = threads;
@@ -275,6 +283,14 @@ MiniEngine *mini_open(const MiniOptions *options, atomic_bool *cancel, const cha
         goto failed;
     }
     llama_attach_threadpool(engine->context, engine->pool, NULL);
+
+    if (draft_path) {
+        engine->draft = mini_draft_open(draft_path, model, context, engine->context, engine->pool);
+        engine->draft_ready = engine->draft != NULL;
+        if (!engine->draft && !options->quiet_backend) {
+            fputs("DSpark unavailable. Continuing with the target model.\n", stderr);
+        }
+    }
 
     // The backend can round its allocation up. Keep the requested user budget.
     engine->capacity = options->context;
@@ -305,6 +321,7 @@ void mini_close(MiniEngine *engine)
     free(engine->prompt);
     llama_sampler_free(engine->sampler);
     if (engine->batch) llama_batch_ext_free(engine->batch);
+    mini_draft_close(engine->draft);
     llama_free(engine->context);
     if (engine->pool) {
         ggml_threadpool_free(engine->pool);
@@ -335,6 +352,8 @@ void mini_reset(MiniEngine *engine)
 {
     llama_synchronize(engine->context);
     llama_memory_clear(llama_get_memory(engine->context), true);
+    mini_draft_reset(engine->draft);
+    engine->draft_ready = engine->draft != NULL;
     engine->position = 0;
     engine->pending_answer_count = 0;
 }
@@ -379,6 +398,9 @@ static enum PrefillStatus commit(MiniEngine *engine, llama_token *tokens, int co
         const bool logits = left == batch_size;
         if (!decode(engine, tokens + offset, batch_size, CHAT_SEQUENCE, engine->position, logits)) {
             return PREFILL_FAILED;
+        }
+        if (engine->draft_ready) {
+            engine->draft_ready = mini_draft_commit(engine->draft, engine->position, batch_size);
         }
         remember(engine, tokens + offset, batch_size);
         offset += batch_size;
@@ -573,6 +595,12 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
     }
     const int think_budget = limit / 2 < THINK_LIMIT ? limit / 2 : THINK_LIMIT;
 
+    // A block starts with the last sampled token. Future candidates are
+    // consumed only while each independent target draw agrees with them.
+    llama_token block[MINI_PROPOSALS + 1];
+    int verified = 0, consumed = 0;
+    int rounds = 0, committed = 0;
+    bool propose = engine->draft_ready && !sampling;
     double first_token = 0.0;
     result.status = MINI_LIMIT;
     while (result.stats.tokens < limit) {
@@ -581,9 +609,24 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
             break;
         }
         if (input != LLAMA_TOKEN_NULL) {
-            if (!decode(engine, &input, 1, GENERATION_SEQUENCE, position, 1)) {
-                goto decoding_failed;
+            if (verified == 0) {
+                block[0] = input;
+                int room = limit - result.stats.tokens - 1;
+                if (room > MINI_PROPOSALS) room = MINI_PROPOSALS;
+                verified = 1;
+                if (propose && !thinking && room > 0) {
+                    verified += mini_draft_predict(engine->draft, position, block, room);
+                }
+                if (verified > 1) mini_set_verifying(engine->pool, true);
+                const bool ok = decode(engine, block, verified, GENERATION_SEQUENCE, position, verified);
+                if (verified > 1) {
+                    llama_synchronize(engine->context);
+                    mini_set_verifying(engine->pool, false);
+                }
+                if (!ok) goto decoding_failed;
+                consumed = 0;
             }
+            ++consumed;
             ++position;
         }
         if (atomic_load_explicit(cancel, memory_order_relaxed)) {
@@ -596,6 +639,7 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
             if (result.stats.tokens + 1 >= limit) {
                 break;
             }
+            verified = 0;
             --limit;
             input = engine->think_end;
             llama_sampler_accept(engine->sampler, input);
@@ -603,7 +647,27 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
             continue;
         }
         const llama_token token = sampling ? sample_grammar(engine, sampling) :
-            mini_chat_sampler_sample(engine->sampler, engine->context, -1);
+            mini_chat_sampler_sample(engine->sampler, engine->context, verified ? consumed - 1 : -1);
+        if (verified && (consumed == verified || token != block[consumed] ||
+                         token == engine->think_start || llama_vocab_is_eog(engine->vocab, token))) {
+            if (consumed < verified && !llama_memory_seq_rm(memory, GENERATION_SEQUENCE, position, -1)) {
+                goto decoding_failed;
+            }
+            if (engine->draft_ready) {
+                engine->draft_ready = mini_draft_commit(engine->draft, position - consumed, consumed);
+                if (!engine->draft_ready) propose = false;
+            }
+            // A low acceptance rate costs more than ordinary decoding.
+            // Re-evaluate each turn because code and prose behave differently.
+            if (propose && !thinking) {
+                committed += consumed;
+                if (++rounds == 8) {
+                    if (committed < 16) propose = false;
+                    committed = rounds = 0;
+                }
+            }
+            verified = 0;
+        }
         if (sampling) {
             if (token == LLAMA_TOKEN_NULL) {
                 result.error = "No token satisfies the grammar.";
@@ -643,6 +707,13 @@ static MiniResult generate(MiniEngine *engine, const char *question, atomic_bool
         }
     }
     llama_synchronize(engine->context);
+    if (verified) {
+        // Cancellation can interrupt a block after only some rows were read.
+        if (!llama_memory_seq_rm(memory, GENERATION_SEQUENCE, position, -1)) goto decoding_failed;
+        if (engine->draft_ready) {
+            engine->draft_ready = mini_draft_commit(engine->draft, position - consumed, consumed);
+        }
+    }
     const int decoded_reply = !has_reasoning ? position - engine->position : 0;
     bool reuse_reply = decoded_reply > 0;
     if (reuse_reply) {

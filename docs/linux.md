@@ -117,6 +117,35 @@ Earlier turns remain available in the terminal scrollback.
 If CMake reports that the project has moved, configure a fresh build
 directory with `-B`. The cache stores absolute paths.
 
+## Optional DSpark proposals
+
+Use this experimental mode with the bundled CPU backend and MiniCPM5-15B-A2.5B
+Q6_K. It can accelerate predictable code. It can slow down prose and adds
+memory pressure. The welcome screen remains independent of both GGUF files.
+
+Download the [official MiniCPM5 DSpark companion](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF)
+and prepare a local Q8_0 copy once. Only the companion is converted.
+The converter refuses to overwrite an existing destination.
+
+```sh
+cmake --build build --target CPM3ngine-prepare-draft --parallel 4
+./build/CPM3ngine-prepare-draft /path/to/MiniCPM5-15B-A2.5B-DSpark.gguf build/MiniCPM5-DSpark-Q8_0.gguf
+```
+
+With the Q6_K file already selected, start a session with
+
+```sh
+MINI_DSPARK="$PWD/build/MiniCPM5-DSpark-Q8_0.gguf" ./build/CPM3ngine
+```
+
+Leave `MINI_DSPARK` unset for ordinary generation. DSpark proposes up to
+three tokens. The Q6_K sampler chooses each output and rejects a proposed
+suffix on the first mismatch. After eight rounds yielding fewer than
+16 tokens, proposals stop for the remainder of the reply. The draft
+cache is limited to 4096 positions. The target continues with its original
+context budget. The [measurements](optimization/README.md) include both
+prose and code.
+
 ## Benchmark
 
 Use the separate benchmark with MiniCPM5-15B-A2.5B Q6_K and an ordinary prompt.

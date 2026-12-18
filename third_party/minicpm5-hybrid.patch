@@ -1,0 +1,65 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1827,31 +1827,44 @@
+     }
+ 
+ #if defined(__AVX512BW__) && defined(__AVX2__) && defined(__FMA__)
+-    // Single-token MoE decode: distribute contiguous spans of the selected
+-    // projections directly, avoiding per-expert tables and chunk counters.
++    // Single-token Q6_K decode: start with contiguous spans, then let
++    // workers claim disjoint tiles of the remaining selected projections.
+     if (ids->ne[1] == 1 && ne12 == 1 && ne13 == 1 && type == GGML_TYPE_Q6_K &&
+             src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
++        if (ith == 0) {
++            ggml_threadpool_chunk_set(params->threadpool, 0);
++        }
+         ggml_barrier(params->threadpool);
+         const size_t stride = ggml_row_size(vec_dot_type, ne10);
+         const int64_t rows = ne01 * n_ids;
+-        const int64_t end = rows * (ith + 1) / nth;
+-        for (int64_t start = rows * ith / nth; start < end; ) {
+-            const int id = start / ne01;
+-            const int expert = *(const int32_t *) ((const char *) ids->data + id*ids->nb[0]);
+-            const int64_t first = start % ne01;
+-            const int64_t count = MIN(end - start, ne01 - first);
+-            float * out = (float *) ((char *) dst->data + id*nb1) + first;
+-            if (expert == -1) {
+-                memset(out, 0, count*sizeof(float));
+-            } else {
+-                GGML_ASSERT(expert >= 0 && expert < n_as);
+-                const char * weights = (const char *) src0->data + expert*nb02 + first*nb01;
+-                const char * input = (const char *) params->wdata + (id % ne11)*stride;
+-                for (int64_t row = 0; row < count; ++row) {
+-                    type_traits_cpu[type].vec_dot(ne00, out + row, 0, weights + row*nb01, 0, input, 0, 1);
++        const int64_t grain = MAX(8, rows / (16 * nth));
++        const int64_t span = rows * 3 / (4 * nth * grain) * grain;
++        int64_t start = span * ith;
++        int64_t end = start + span;
++        for (;;) {
++            while (start < end) {
++                const int id = start / ne01;
++                const int expert = *(const int32_t *) ((const char *) ids->data + id*ids->nb[0]);
++                const int64_t first = start % ne01;
++                const int64_t count = MIN(end - start, ne01 - first);
++                float * out = (float *) ((char *) dst->data + id*nb1) + first;
++                if (expert == -1) {
++                    memset(out, 0, count*sizeof(float));
++                } else {
++                    GGML_ASSERT(expert >= 0 && expert < n_as);
++                    const char * weights = (const char *) src0->data + expert*nb02 + first*nb01;
++                    const char * input = (const char *) params->wdata + (id % ne11)*stride;
++                    for (int64_t row = 0; row < count; ++row) {
++                        type_traits_cpu[type].vec_dot(ne00, out + row, 0, weights + row*nb01, 0, input, 0, 1);
++                    }
+                 }
++                start += count;
++            }
++            start = span * nth + grain * ggml_threadpool_chunk_add(params->threadpool, 1);
++            if (start >= rows) {
++                break;
+             }
+-            start += count;
++            end = MIN(start + grain, rows);
+         }
+         ggml_compute_forward_mul_mat_id_scale(params, dst);
+         return;

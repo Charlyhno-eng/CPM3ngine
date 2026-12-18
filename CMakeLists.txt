@@ -44,8 +44,17 @@ FetchContent_MakeAvailable(llama_cpp)
 # Existing build trees have already completed FetchContent's patch step.
 # Apply decode patches to the pinned sources on both fresh and incremental builds.
 if(NOT FETCHCONTENT_SOURCE_DIR_LLAMA_CPP)
-    foreach(patch_name IN ITEMS minicpm5-q6 minicpm5-q8-attention minicpm5-q8-keys minicpm5-q8-k
-                                minicpm5-grouped-attention)
+    # The hybrid scheduler replaces the original Q6_K row loop. Once it
+    # is installed, that part of the base patch no longer reverse-applies.
+    execute_process(COMMAND "${GIT_EXECUTABLE}" apply --no-index --reverse --check
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minicpm5-hybrid.patch"
+        WORKING_DIRECTORY "${llama_cpp_SOURCE_DIR}" RESULT_VARIABLE needs_hybrid ERROR_QUIET)
+    set(decode_patches minicpm5-prefetch minicpm5-q8-attention minicpm5-q8-keys minicpm5-q8-k
+                       minicpm5-grouped-attention minicpm5-batch)
+    if(needs_hybrid)
+        list(PREPEND decode_patches minicpm5-q6 minicpm5-hybrid)
+    endif()
+    foreach(patch_name IN LISTS decode_patches)
         set(decode_patch "${CMAKE_CURRENT_SOURCE_DIR}/third_party/${patch_name}.patch")
         execute_process(COMMAND "${GIT_EXECUTABLE}" apply --no-index --reverse --check "${decode_patch}"
             WORKING_DIRECTORY "${llama_cpp_SOURCE_DIR}" RESULT_VARIABLE needs_patch ERROR_QUIET)
@@ -55,6 +64,7 @@ if(NOT FETCHCONTENT_SOURCE_DIR_LLAMA_CPP)
         endif()
     endforeach()
     set_property(SOURCE "${llama_cpp_SOURCE_DIR}/ggml/src/ggml-cpu/ops.cpp"
+        "${llama_cpp_SOURCE_DIR}/ggml/src/ggml-cpu/arch/x86/quants.c"
         TARGET_DIRECTORY ggml-cpu APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/backend")
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -74,7 +84,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(CPM3ngine-test-attention PRIVATE "${llama_cpp_SOURCE_DIR}/ggml/src")
     target_link_libraries(CPM3ngine-test-attention PRIVATE ggml-cpu ggml-base m)
 endif()
-add_library(mini-engine STATIC src/engine.c src/backend/minicpm_chat_sampler.c)
+add_library(mini-engine STATIC src/engine.c src/backend/minicpm_chat_sampler.c src/backend/minicpm5_draft.c)
+if(NOT FETCHCONTENT_SOURCE_DIR_LLAMA_CPP)
+    target_compile_definitions(mini-engine PRIVATE MINI_VERIFY_ROUTER)
+endif()
 target_include_directories(mini-engine PUBLIC src)
 target_compile_features(mini-engine PUBLIC c_std_11)
 target_compile_options(mini-engine PRIVATE -Wall -Wextra -Wpedantic)
@@ -130,3 +143,8 @@ add_executable(CPM3ngine-bench EXCLUDE_FROM_ALL
     src/app/terminal_io.c)
 target_compile_options(CPM3ngine-bench PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(CPM3ngine-bench PRIVATE mini-engine)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT FETCHCONTENT_SOURCE_DIR_LLAMA_CPP)
+    add_executable(CPM3ngine-prepare-draft EXCLUDE_FROM_ALL src/app/prepare_draft.c)
+    target_link_libraries(CPM3ngine-prepare-draft PRIVATE llama)
+endif()

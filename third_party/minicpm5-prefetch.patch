@@ -1,0 +1,13 @@
+--- a/ggml/src/ggml-cpu/arch/x86/quants.c
++++ b/ggml/src/ggml-cpu/arch/x86/quants.c
+@@ -2615,8 +2615,9 @@
+         0x0003000300030003, 0x0003000300030003, 0x0002000200020002, 0x0002000200020002,
+         0x0001000100010001, 0x0001000100010001, 0, 0);
+     for (int i = 0; i < nb; ++i) {
+-        // Prefetch one line 1 KiB ahead, including across adjacent rows.
++        // Fetch two lines per 210-byte Q6_K block, including across adjacent rows.
+         _mm_prefetch((const char *) ((uintptr_t) (x + i) + 1024), _MM_HINT_T1);
++        _mm_prefetch((const char *) ((uintptr_t) (x + i) + 1152), _MM_HINT_T1);
+         const float d = y[i].d * GGML_CPU_FP16_TO_FP32(x[i].d);
+         const __m128i scales = _mm_loadu_si128((const __m128i *)x[i].scales);
+         const __m256i sums = _mm256_loadu_si256((const __m256i *)y[i].bsums);

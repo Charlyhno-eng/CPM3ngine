@@ -1,5 +1,253 @@
 # MiniCPM5 performance
 
+## Optional DSpark and shared Q6_K projections, 2026-12-18
+
+Use the same i7-1195G7 on AC, native Release, four threads, Q6_K target,
+hybrid experts and visible desktop as in the [chat tests](#visible-chat-and-the-18-tokens-target).
+The optional [DSpark companion](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF)
+proposes tokens. Only the original target samples the text. A rejected
+suffix is removed from the target KV cache before generation continues.
+The Q8_0 companion file is 460,627,872 bytes. No weights are loaded
+at the welcome screen.
+
+### Verification and generation
+
+Unpack a Q6_K weight block once for two to four activation vectors.
+Use separate AVX-512 VNNI accumulators and the original reduction order.
+Keep the single-position F32 router path during multi-position verification.
+In the [recorded-prefix diagnostic](#replay-diagnostic) all 192 logit
+vectors matched for each of the three group sizes. Median verification
+rates for pairs and groups of four rose from 20.09 and 24.36 to 20.57
+and 30.39 positions/s. Groups of three reached 26.50 positions/s.
+
+Use the [three-turn prompts](#measurement) at context 32000, seed 2026,
+64 tokens per reply. The following end-to-end decode rates include
+drafting and rejected work. Each row represents one conversation.
+
+| Configuration | Explanation | Story | Code |
+| --- | ---: | ---: | ---: |
+| BF16 companion, confidence 0.40, three proposals | 9.12 | 8.84 | 15.54 |
+| Q4_0 companion, confidence 0.25, three proposals | 10.16 | 10.81 | 18.13 |
+| Q8_0 companion, confidence 0.25, three proposals | 9.93 | 10.56 | 18.57 |
+| Q8_0 companion, four proposals | 9.71 | 10.11 | 18.09 |
+| Q8_0 companion, five proposals | 9.06 | 9.14 | 16.57 |
+| Q8_0 companion, seven proposals, different text | 8.64 | 8.52 | 12.26 |
+| Integrated reference, proposals off | 13.48 | 13.78 | 13.73 |
+| Integrated Q8_0 companion, adaptive fallback | 12.43 | 13.75 | 18.47 |
+
+Keep three proposals with a confidence threshold of 0.25. Disable proposals
+for the rest of the reply if eight rounds yield fewer than 16 tokens.
+With the Q8_0 companion before fallback, the three replies needed 50, 51
+and 20 proposal rounds respectively. Low acceptance explains the cost
+on prose. Leave DSpark opt-in. The [Linux guide](../linux.md#optional-dspark-proposals)
+covers preparation. Run the fixed-seed comparison with
+
+```sh
+python3 tests/compare_draft.py --model "$model" --draft build/MiniCPM5-DSpark-Q8_0.gguf
+```
+
+All seven replies matched byte for byte at limits of 64, 7 and 128.
+A separate five-prompt test with three interruptions and one context reset
+also produced identical output with proposals enabled and disabled.
+The separate 128-token code prompt slowed from 14.23 to 13.18 tokens/s.
+These samples do not establish equivalence for all inputs.
+
+In a separate diagnostic without adaptive fallback, the English prompt
+`Explain how the Linux page cache works.` elicited a French reply.
+At seed 2026, context 32000 and four threads, only 12 of 45 first
+proposals matched the sampled text piece. The 64-token run reached
+8.50 tokens/s with 1.382 s drafting and 5.972 s verifying. Increasing
+proposal depth cannot recover rounds that fail on the first token.
+
+### Visible application
+
+Use the interactive Kitty protocol below. Exclude overlapping benchmark
+processes. A prototype with Q8_0 proposals reached 18.49 tokens/s on
+371 tokens of C code. The integrated version reached 16.79 on 337 code
+tokens, 13.37 on 266 story tokens and 13.51 on 271 explanation tokens.
+The earlier visible reference without proposals reached 13.53, 13.46
+and 12.74 respectively. These independent generations used the default
+chat sampler. The 18 tokens/s target remains open for sustained use.
+
+## Weight traffic and batched verification, 2026-12-18
+
+Use the [three-turn benchmark](#measurement) on AC, i7-1195G7, native
+Release, MiniCPM5-15B-A2.5B Q6_K, four threads, context 32000, seed 2026
+and 64 tokens per turn. Keep the display on and Codex visible. The
+reference includes 75/25 hybrid scheduling and both T1 prefetches.
+
+A temporary CPU graph timer on worker zero measured 189 single-token
+steps, excluding the three prefills. Mean graph time was 71.76 ms
+against a 55.56 ms budget at 18 tokens/s. Expert matrix operations took
+36.82 ms, the vocabulary projection 7.06 ms, F32 matrices 1.30 ms,
+other ordinary matrices 23.64 ms and remaining nodes 2.93 ms. These
+times include synchronization. The uninstrumented binary was restored.
+
+Test AVX-512 VPDPWSSD with two T1 lines 128 bytes apart. Median decode
+rates in order were 13.66 (reference), 13.72 (1024-byte lead), 14.33
+(1536), 14.45 (reference), 14.08 (768), 14.22 (2048) and 14.18
+(reference). All conversations matched stdout byte for byte. No variant
+beat both neighboring references. Keep the existing arithmetic.
+
+### Reusing weights across positions
+
+Read the GGUF shapes and trace the 16 selected expert IDs per MoE layer
+during ordinary generation. Exclude the final-layer prompt selection.
+Across adjacent pairs in the three replies, the mean union per layer was
+23.35 experts. For four positions it was 34.26. The selected experts
+account for 1,114,767,360 bytes out of 2,083,054,464 active weight bytes
+per step, excluding the embedding lookup. Loading each distinct weight
+once per pair would read about 2.60 GB instead of 4.17 GB.
+
+### Replay diagnostic
+
+Record all 192 sampled tokens and full logit vectors. In a separate
+temporary benchmark, increase both context output limits to eight.
+Feed the recorded tokens in groups, request logits at every position
+and compare them with the sequential reference. Continue on the recorded
+prefix regardless of the sampled result. Time only decode and synchronize
+for the 63 post-prefill positions per reply. These rates exclude drafting,
+sampling, rollback and rejected work and cannot be reported as chat speed.
+
+| Group size | Median positions/s | Bit-identical logit vectors out of 192 |
+| --- | ---: | ---: |
+| 1 | 13.58 | 192 |
+| 2 | 20.23 | 1 |
+| 3 | 23.92 | 1 |
+| 4 | 26.06 | 1 |
+| 8 | 27.82 | 1 |
+| 2 with sequential router | 20.09 | 192 |
+| 4 with sequential router | 24.36 | 192 |
+
+Hashing intermediate tensors located the first divergence at
+`ffn_moe_logits-1`. In the temporary ggml-cpu.c build, bypass the first
+`llamafile_sgemm` fast path in `ggml_compute_forward_mul_mat` for F32
+router weights with ne00=2048, ne01=160 and ne11<=8. This retains
+the single-position reduction order. Standard attention sufficed.
+All sampled tokens matched with that change. Scope the router change to speculative verification only.
+Changing ordinary short prefills could change the starting distribution.
+
+At 20.09 verified positions/s a pair costs about 99.6 ms. A perfect
+proposal has under 11.6 ms for all other work at the 18 token/s target.
+Even at zero proposal cost, about 79% of one-token proposals must match.
+
+## Visible chat and the 18 token/s target, 2026-12-18
+
+Test the hybrid 75/25 build on the i7-1195G7 on AC with the display on
+and the Codex terminal open throughout. Use MiniCPM5-15B-A2.5B Q6_K,
+native Release and four threads. For live checks launch a fresh interactive
+chat inside Kitty with the default sampler. Queue a question, capture the
+ncurses output with script(1) and interrupt 22 seconds after submission.
+Read the last displayed cumulative decode rate. Run the reference in table order and the candidate in reverse order.
+The live samples use independent generations.
+
+| Prompt topic | Reference tokens | Reference tok/s | Candidate tokens | Candidate tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Linux virtual memory for beginners | 253 | 12.74 | 282 | 13.91 |
+| French winter island story | 271 | 13.46 | 280 | 13.89 |
+| C linked list reversal with tests | 275 | 13.52 | 275 | 13.53 |
+
+For controlled comparisons use the [three-turn benchmark](#measurement)
+with redirected output, context 32000, seed 2026 and 64 tokens per turn.
+Change only the prefetch hint in the AVX-512 Q6_K dot product. Median
+rates for successive conversations were 13.12 (reference), 10.54 (NTA
+at 1024 bytes), 13.96 (T2 at 1024), 14.33 (T1 at both 1024 and 1152)
+and 14.05 (reference). Repeat the two-line candidate between references
+to control for drift.
+
+In the ABBA repeat, median decode across six turns per side rose from
+14.020 to 14.295 tokens/s (+2.0%). All nine controlled conversations
+matched the original stdout byte for byte. Keep the two T1 hints.
+The live median rose from 13.46 to 13.89 tokens/s, but desktop activity
+and response length varied. No run sustained 18 tokens/s.
+
+A separate four-thread AVX-512 sequential read probe over 512 MiB
+peaked at 34.91 GB/s in eight passes. Streaming 2.08 GB of weights per
+token at 18 tokens/s would need 37.44 GB/s. Cache reuse and other memory
+traffic affect this estimate. The probe does not establish a hard limit.
+
+## Hybrid expert scheduling and display load, 2026-12-18
+
+Enable hybrid scheduling for the single-token AVX-512 Q6_K expert path.
+Divide the selected projection rows into roughly 16 tiles per worker,
+with at least eight rows per tile. Assign three quarters of the rows
+in contiguous spans rounded down to whole tiles. Claim remaining tiles
+through the thread pool's atomic counter. Each row keeps its original dot
+product and output slot. Other formats and prefill keep their old paths.
+
+Run the [three-turn benchmark](#measurement) on AC, i7-1195G7, native
+Release, MiniCPM5-15B-A2.5B Q6_K, context 32000, seed 2026, 64 tokens per
+turn. With the Codex terminal visible, the earlier 50/50 adaptive split
+gave median rates of 12.92, 13.94, 13.56, 13.08 and 10.89 tokens/s with
+3, 4, 5, 6 and 8 threads respectively. At four threads, 25%, 50% and 75%
+static shares with finer tiles gave 13.99, 14.05 and 14.31 tokens/s in
+one conversation each. The 75% run ranged from 13.66 to 14.35.
+
+Keep the screen on and minimize the separate Kitty window running Codex.
+Its DRM render activity dropped from 7–9% to zero in five one-second
+samples. Run static, hybrid, hybrid, static with four threads and no
+affinity override. Decode rates in tokens/s:
+
+| Scheduler | Explanation | Story | Code |
+| --- | ---: | ---: | ---: |
+| Static | 16.81 | 16.68 | 16.58 |
+| Hybrid | 16.91 | 16.58 | 16.73 |
+| Hybrid | 16.92 | 16.59 | 16.70 |
+| Static | 16.81 | 16.71 | 16.59 |
+
+Median throughput was 16.715 hybrid and 16.695 static. For a single
+256-token reply to “Explique à un débutant comment un système Linux gère
+la mémoire virtuelle, avec des exemples concrets.” hybrid ran first at
+16.16 and static at 16.69. Outputs matched byte for byte in both tests.
+
+Keep the requested 75/25 hybrid policy. It cleared 15 tokens/s under
+lower display load. The comparison shows no clear scheduler speedup,
+and the long reply was slower. These are redirected benchmark results.
+The visible desktop workload can still bring throughput below 15.
+## MiniCPM5 expert read-ahead, 2026-12-18
+
+[Zunzuncito](https://github.com/mseri/zunzuncito/blob/fada88a62fbcb9f0c57dd885b45569d5ab6be9ae/lfm25.c#L926-L935)
+overlaps the next expert chunk's I/O with computation. Test the same timing
+idea for memory-mapped Q6_K weights using T1 cache hints for the first
+1 KiB of each selected projection, in addition to the existing row prefetch.
+Keep routing, quantization and arithmetic unchanged.
+
+Run the [three-turn benchmark](#measurement) on AC, i7-1195G7, native
+Release, MiniCPM5-15B-A2.5B Q6_K, four threads, context 32000, seed 2026,
+64 tokens per turn. After warm-up run A B B A C C A. All seven stdout
+streams matched byte for byte. Median decode tokens/s over six turns
+per side, using the adjacent A runs as reference:
+
+| Read-ahead timing | Reference | Candidate |
+| --- | ---: | ---: |
+| B. All selected experts before the activation barrier | 13.780 | 13.705 |
+| C. Each worker's next expert before computing the current one | 14.040 | 14.025 |
+
+Discard both variants. Neither improved warm decode. These measurements
+do not assess disk streaming under a constrained RAM budget.
+## Tarkh hybrid expert scheduling, 2026-12-18
+
+Adapt [Tarkh's desktop scheduler](https://github.com/RubenTorney/tarkh/blob/da22d06d52ca565d2516dbdec007c58e049e956a/quanta_core/pool.hpp#L682-L691)
+to single-token Q6_K expert projections. Assign half the rows in contiguous
+spans, then distribute the rest through a shared atomic counter. Test 128-row
+blocks and [MiniCPM5's adaptive size](https://github.com/RubenTorney/tarkh/blob/da22d06d52ca565d2516dbdec007c58e049e956a/quanta_core/minicpm5.hpp#L438)
+applied to the flattened selected rows, max(8, rows / (4 × threads)).
+
+Use the [three-turn protocol](#measurement) on AC, i7-1195G7, native Release,
+MiniCPM5-15B-A2.5B Q6_K, four threads, context 32000, seed 2026, 64 tokens
+per turn. Exclude one warm-up and share boundary baselines between ABBA
+series. All ten measured conversations produced byte-identical stdout.
+Median decode tokens/s across six turns per side follow.
+
+| Block size | Baseline | Hybrid |
+| --- | ---: | ---: |
+| 128 rows | 13.250 | 13.065 |
+| Adaptive, baseline drift from 13 to 17 tok/s | 15.410 | 14.745 |
+| Adaptive, stable repeat | 17.050 | 17.055 |
+
+Keep contiguous spans. The stable repeat showed a difference below the
+benchmark's per-turn reporting resolution of 0.01 tok/s.
+
 ## LFM3ngine and Qwen4 CPU experiments, 2026-12-17
 
 Use the [three-turn benchmark](#measurement) on the i7-1195G7 on AC power,

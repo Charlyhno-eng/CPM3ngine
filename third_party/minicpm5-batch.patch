@@ -1,0 +1,96 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -514,10 +514,22 @@
+     struct ggml_compute_state * workers;   // per thread state
+     int          n_threads;   // Number of threads in the pool
+     int32_t      prio;        // Scheduling priority
++    bool         mini_verifying;
+     uint32_t     poll;        // Polling level (0 - no polling)
+ 
+     enum ggml_status ec;
+ };
++
++// Set only between synchronous graphs on the target's private pool.
++void mini_set_verifying(struct ggml_threadpool * pool, bool enabled);
++void mini_set_verifying(struct ggml_threadpool * pool, bool enabled) {
++    pool->mini_verifying = enabled;
++}
++
++#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__) && defined(__FMA__)
++#define MINI_BATCH_Q6
++extern void mini_project_many(int, int, const char *, size_t, int64_t, const void **, float **);
++#endif
+ 
+ // Per-thread state
+ struct ggml_compute_state {
+@@ -1245,6 +1257,20 @@
+ 
+     const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
+ 
++#ifdef MINI_BATCH_Q6
++    if (type == GGML_TYPE_Q6_K && src1->type == GGML_TYPE_F32 && ne12 == 1 && ne13 == 1 &&
++        dst->type == GGML_TYPE_F32 && ne11 <= 4 && ir1_end - ir1_start >= 2 && ir1_end - ir1_start <= 4) {
++        const void *ys[4];
++        float *out[4];
++        for (int k = ir1_start; k < ir1_end; k++) {
++            ys[k - ir1_start] = (const char *)wdata + k * src1_col_stride;
++            out[k - ir1_start] = (float *)((char *)dst->data + k * nb1) + ir0_start;
++        }
++        mini_project_many(ir1_end - ir1_start, ne00, (const char *)src0->data + ir0_start * nb01, nb01,
++                          ir0_end - ir0_start, ys, out);
++        return;
++    }
++#endif
+     // attempt to reduce false-sharing (does not seem to make a difference)
+     // 16 * 2, accounting for mmla kernels
+     float tmp[32];
+@@ -1417,7 +1443,8 @@
+ 
+     const bool src1_cont = ggml_is_contiguous(src1);
+ 
+-    if (!params->use_ref && src1_cont) {
++    if (!params->use_ref && src1_cont &&
++            !(params->threadpool->mini_verifying && src0->type == GGML_TYPE_F32)) {
+         for (int64_t i13 = 0; i13 < ne13; i13++)
+             for (int64_t i12 = 0; i12 < ne12; i12++)
+                 if (!llamafile_sgemm(params,
+@@ -1626,6 +1653,21 @@
+     const int64_t blck_0 = 16;
+     const int64_t blck_1 = 16;
+ 
++#ifdef MINI_BATCH_Q6
++    if (type == GGML_TYPE_Q6_K && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && ids->ne[1] <= 4 &&
++        ir1_end - ir1_start >= 2 && ir1_end - ir1_start <= 4) {
++        const void *ys[4];
++        float *out[4];
++        for (int k = ir1_start; k < ir1_end; k++) {
++            struct mmid_row_mapping r = MMID_MATRIX_ROW(cur_a, k);
++            ys[k - ir1_start] = (const char *)wdata + (r.i1 % ne11 + r.i2 * ne11) * row_size;
++            out[k - ir1_start] = (float *)((char *)dst->data + r.i1 * nb1 + r.i2 * nb2) + ir0_start;
++        }
++        mini_project_many(ir1_end - ir1_start, ne00, src0_cur + ir0_start * nb01, nb01, ir0_end - ir0_start, ys,
++                          out);
++        return;
++    }
++#endif
+     float tmp[16];
+ 
+     for (int64_t iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+@@ -3569,6 +3611,7 @@
+         threadpool->abort            = -1;
+         threadpool->workers          = NULL;
+         threadpool->n_threads        = tpp->n_threads;
++        threadpool->mini_verifying   = false;
+         threadpool->poll             = tpp->poll;
+         threadpool->prio             = tpp->prio;
+         threadpool->ec               = GGML_STATUS_SUCCESS;
+--- a/ggml/src/ggml-cpu/arch/x86/quants.c
++++ b/ggml/src/ggml-cpu/arch/x86/quants.c
+@@ -4317,3 +4317,7 @@
+     ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
+ #endif
+ }
++
++#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX2__) && defined(__FMA__)
++#include "minicpm5-batch.h"
++#endif
